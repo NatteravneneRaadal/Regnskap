@@ -1,9 +1,9 @@
 """Lager regnskapssiden (index.html) fra regnskapsarbeidsboka.
 
-Bruk:  python generate_regnskap.py <regnskap.xlsx eller mappe> <mal.html> <ut.html> [år]
+Bruk:  python generate_regnskap.py <regnskap.xlsx eller mappe> <mal.html> <ut.html>
 
-Leser arkene "<år> Hovedbok" og "<år> Årsregnskap". Uten år brukes det
-høyeste året som har begge arkene. Er første argument en mappe, brukes
+Leser alle år som har både arket "<år> Hovedbok" og "<år> Årsregnskap".
+På siden kan man velge år; inneværende år vises først. Er første argument en mappe, brukes
 Excel-fila i mappa som har det nyeste året.
 """
 import glob
@@ -50,7 +50,9 @@ def les_hovedbok(ws):
 
 
 def les_aarsregnskap(ws):
-    oppstillinger, cur, forventer_aar = [], None, False
+    """Returnerer (oppstillinger, noter). Alt etter en overskrift som starter
+    med «Noter» regnes som fritekst-noter."""
+    oppstillinger, noter, cur, forventer_aar, i_noter = [], [], None, False, False
     for r in ws.iter_rows(values_only=True):
         tekst, a, b = r[1], r[2], r[3]
         if forventer_aar and a is not None:
@@ -60,17 +62,32 @@ def les_aarsregnskap(ws):
         if tekst is None:
             continue
         tekst = str(tekst).strip()
+        if not tekst:
+            continue
+        if i_noter or tekst.lower().startswith("noter"):
+            if i_noter:
+                noter.append(tekst)
+            i_noter = True
+            continue
         if " - " in tekst and a is None:
             cur = {"tittel": tekst.split(" - ")[0], "kolonner": [], "rader": []}
             oppstillinger.append(cur)
             forventer_aar = True
+        elif cur is None:
+            continue
         elif tekst in SEKSJONER:
             cur["rader"].append({"type": "seksjon", "tekst": tekst})
         else:
             typ = "sum" if tekst.startswith("Sum") or tekst == "Årsresultat" else "linje"
             cur["rader"].append({"type": typ, "tekst": tekst,
                                  "v": [round(a or 0, 2), round(b or 0, 2)]})
-    return oppstillinger
+    return oppstillinger, noter
+
+
+def alle_aar(wb):
+    return sorted(int(m.group(1)) for n in wb.sheetnames
+                  if (m := re.match(r"(\d{4}) Hovedbok$", n))
+                  and f"{m.group(1)} Årsregnskap" in wb.sheetnames)
 
 
 def velg_fil(kilde):
@@ -88,18 +105,26 @@ def velg_fil(kilde):
 def main():
     kilde, mal, ut = sys.argv[1:4]
     wb = openpyxl.load_workbook(velg_fil(kilde), data_only=True)
-    aar = int(sys.argv[4]) if len(sys.argv) > 4 else finn_aar(wb)
-    ib, tx = les_hovedbok(wb[f"{aar} Hovedbok"])
-    oppst = les_aarsregnskap(wb[f"{aar} Årsregnskap"])
-    data = {"aar": aar, "ib": ib, "tx": tx, "oppstillinger": oppst,
-            "sisteBilag": max(t["d"] for t in tx) if tx else None,
-            "generert": datetime.now().strftime("%Y-%m-%d")}
+    aarsdata = {}
+    for aar in alle_aar(wb):
+        try:
+            ib, tx = les_hovedbok(wb[f"{aar} Hovedbok"])
+            oppst, noter = les_aarsregnskap(wb[f"{aar} Årsregnskap"])
+        except Exception as e:  # et ødelagt eldre ark skal ikke stoppe hele siden
+            print(f"Hopper over {aar}: {e}")
+            continue
+        aarsdata[str(aar)] = {"ib": ib, "tx": tx, "oppstillinger": oppst, "noter": noter,
+                              "sisteBilag": max(t["d"] for t in tx) if tx else None}
+    if not aarsdata:
+        sys.exit("Fant ingen år med både Hovedbok- og Årsregnskap-ark")
+    data = {"aar": aarsdata, "generert": datetime.now().strftime("%Y-%m-%d")}
     html = open(mal, encoding="utf-8").read()
     # Én transaksjon per linje, så ingen linje blir for lang
     js = json.dumps(data, ensure_ascii=False).replace('{"b":', '\n{"b":')
     html = html.replace("/*__DATA__*/null", js)
     open(ut, "w", encoding="utf-8").write(html)
-    print(f"Skrev {ut}: {aar}, {len(tx)} bilag")
+    print(f"Skrev {ut}: år {', '.join(aarsdata)}; "
+          f"{sum(len(a['tx']) for a in aarsdata.values())} bilag")
 
 
 if __name__ == "__main__":
